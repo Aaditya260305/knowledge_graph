@@ -32,6 +32,8 @@ DEFAULT_CONFIG = {
     'classifier_hidden':  256,
     'dropout':            0.3,
     'use_comment_gen':    False,
+    'comment_loss_weight': 0.5,
+    'comment_context_len': 8,
 
     # These are filled from data
     'vocab_size':         10000,
@@ -46,6 +48,10 @@ DEFAULT_CONFIG = {
     'batch_size':         32,
     'max_seq_len':        256,
     'max_triples':        20,
+    'max_sentences':      12,
+    'max_words_per_sentence': 40,
+    'max_comment_len':    50,
+    'use_wikidata':       True,
     'label_smoothing':    0.1,
 
     # Paths
@@ -81,6 +87,7 @@ class EKNetTrainer:
             self.optimizer, mode='max', factor=0.5, patience=2)
         self.criterion = nn.CrossEntropyLoss(
             label_smoothing=config.get('label_smoothing', 0.0))
+        self.comment_criterion = nn.CrossEntropyLoss(ignore_index=0)
         self.log: list = []
 
     def _batch_to_device(self, batch: dict) -> dict:
@@ -97,6 +104,16 @@ class EKNetTrainer:
             self.optimizer.zero_grad()
             out = self.model(batch)
             loss = self.criterion(out['logits'], batch['labels'])
+
+            if 'comment_logits' in out and 'comment_ids' in batch:
+                # Teacher-forced comment loss
+                logits = out['comment_logits']  # (B, T, V)
+                targets = batch['comment_ids']  # (B, T)
+                loss_comment = self.comment_criterion(
+                    logits.view(-1, logits.size(-1)),
+                    targets.view(-1)
+                )
+                loss = loss + self.config.get('comment_loss_weight', 0.5) * loss_comment
 
             if torch.isnan(loss) or torch.isinf(loss):
                 nan_batches += 1
@@ -214,7 +231,7 @@ class EKNetTrainer:
     def test(self, test_loader: DataLoader,
              checkpoint_path: Optional[str] = None) -> Dict:
         if checkpoint_path:
-            ckpt = torch.load(checkpoint_path, map_location=self.device)
+            ckpt = torch.load(checkpoint_path, map_location=self.device, weights_only=False)
             self.model.load_state_dict(ckpt['model_state'])
             print(f"[Test] Loaded checkpoint from {checkpoint_path} "
                   f"(epoch {ckpt.get('epoch','?')})")
@@ -303,6 +320,10 @@ class AblationTrainer(EKNetTrainer):
         if not self.flags.get('use_text', True):
             batch['token_ids']     = torch.zeros_like(batch['token_ids'])
             batch['tfidf_weights'] = torch.zeros_like(batch['tfidf_weights'])
+            if 'sentence_ids' in batch:
+                batch['sentence_ids'] = torch.zeros_like(batch['sentence_ids'])
+            if 'sentence_weights' in batch:
+                batch['sentence_weights'] = torch.zeros_like(batch['sentence_weights'])
         return batch
 
 
@@ -321,17 +342,29 @@ class EKNetInference:
         from eknet_data import Vocabulary
         self.vocab = Vocabulary.load(vocab_path)
 
-        ckpt = torch.load(checkpoint_path, map_location=self.device)
+        ckpt = torch.load(checkpoint_path, map_location=self.device, weights_only=False)
         self.config = ckpt['config']
         self.model  = EKNet(self.config).to(self.device)
         self.model.load_state_dict(ckpt['model_state'])
         self.model.eval()
         print(f"[Inference] Model loaded from {checkpoint_path}")
 
+    def _decode_tokens(self, token_ids: list) -> str:
+        words = []
+        for tid in token_ids:
+            if tid in (self.vocab.PAD, self.vocab.BOS):
+                continue
+            if tid == self.vocab.EOS:
+                break
+            if tid < len(self.vocab.idx2word):
+                words.append(self.vocab.idx2word[tid])
+        return " ".join(words).strip()
+
     @torch.no_grad()
     def predict(self, text: str) -> dict:
         from eknet_data import (extract_triples, extract_ontology_features,
-                                compute_tfidf_weights, ONTO_FEATURE_DIM)
+                                compute_tfidf_weights, extract_pseudo_comment,
+                                ONTO_FEATURE_DIM)
         MAX_L = self.config.get('max_seq_len', 256)
         MAX_T = self.config.get('max_triples', 20)
 
@@ -358,13 +391,31 @@ class EKNetInference:
             'tail_ids':      torch.tensor([tail_ids], dtype=torch.long).to(self.device),
             'triple_mask':   torch.tensor([mask],     dtype=torch.float).to(self.device),
             'onto_features': torch.tensor([onto],     dtype=torch.float).to(self.device),
+            'generate_comment': True,
         }
         out    = self.model(batch)
         probs  = torch.softmax(out['logits'], dim=-1)[0].cpu().tolist()
         pred   = int(np.argmax(probs))
+        comment = None
+        if 'comment_logits' in out:
+            token_ids = out['comment_logits'][0].argmax(dim=-1).cpu().tolist()
+            comment = self._decode_tokens(token_ids)
+            # If too many UNKs or empty, fall back to extractive comment
+            if not comment or '<unk>' in comment:
+                comment = None
+        if not comment:
+            # Fallback to extractive pseudo-comment if generation is empty/UNK-heavy
+            fallback_ids = extract_pseudo_comment(
+                text,
+                self.vocab,
+                {},
+                max_len=self.config.get('max_comment_len', 50)
+            )
+            comment = self._decode_tokens(fallback_ids)
         return {
             'prediction':   'FAKE' if pred == 1 else 'REAL',
             'prob_real':    round(probs[0], 4),
             'prob_fake':    round(probs[1], 4),
             'confidence':   round(max(probs), 4),
+            'comment':      comment,
         }

@@ -7,11 +7,14 @@ import os
 import re
 import json
 import string
+import time
+from typing import List, Tuple, Dict, Optional
+from collections import Counter
+from math import log
+
 import numpy as np
 import pandas as pd
-from collections import Counter
-from typing import List, Tuple, Dict, Optional
-from math import log
+import requests
 
 import torch
 from torch.utils.data import Dataset, DataLoader
@@ -130,21 +133,38 @@ def build_idf(all_token_ids: List[List[int]]) -> Dict[int, float]:
 
 # Simple relation categories
 RELATION_MAP = {
-    'PERSON':   0,
-    'ORG':      1,
-    'GPE':      2,
-    'LOC':      3,
-    'DATE':     4,
-    'TIME':     5,
-    'MONEY':    6,
-    'PRODUCT':  7,
-    'EVENT':    8,
-    'NORP':     9,
-    'MISC':    10,
+    'PERSON':    0,
+    'ORG':       1,
+    'GPE':       2,
+    'LOC':       3,
+    'DATE':      4,
+    'TIME':      5,
+    'MONEY':     6,
+    'PRODUCT':   7,
+    'EVENT':     8,
+    'NORP':      9,
+    'MISC':     10,
+    # Wikidata-style relations (subset, mapped to integers)
+    'instance_of': 11,   # P31
+    'subclass_of': 12,   # P279
+    'part_of':     13,   # P361
+    'country':     14,   # P17
+    'located_in':  15,   # P131
+    'capital_of':  16,   # P1376
+    'owner':       17,   # P127
 }
 NUM_RELATIONS = len(RELATION_MAP) + 1   # +1 for UNK
 
 ENTITY_VOCAB: Dict[str, int] = {'<PAD>': 0, '<UNK>': 1}
+
+# Wikidata caching (in-memory; optionally persisted to disk)
+WIKIDATA_SEARCH_URL = "https://www.wikidata.org/w/api.php"
+WIKIDATA_SPARQL_URL = "https://query.wikidata.org/sparql"
+
+WIKIDATA_CACHE = {
+    'entity_to_qid': {},
+    'qid_to_triples': {},
+}
 
 
 def get_entity_id(entity_text: str) -> int:
@@ -154,23 +174,114 @@ def get_entity_id(entity_text: str) -> int:
     return ENTITY_VOCAB[entity_text]
 
 
-def extract_triples_spacy(text: str, max_triples: int = 30
-                           ) -> List[Tuple[int, int, int]]:
-    """Use spaCy NER to extract (entity_id, relation_id, entity_id) triples."""
+def _wikidata_search_entity(entity_text: str, session: requests.Session,
+                            timeout_s: float = 5.0) -> Optional[str]:
+    """Search Wikidata for an entity label and return QID (best match)."""
+    entity_text = entity_text.strip()
+    if not entity_text:
+        return None
+    if entity_text in WIKIDATA_CACHE['entity_to_qid']:
+        return WIKIDATA_CACHE['entity_to_qid'][entity_text]
+    params = {
+        'action': 'wbsearchentities',
+        'search': entity_text,
+        'language': 'en',
+        'format': 'json',
+        'limit': 1,
+    }
+    try:
+        resp = session.get(WIKIDATA_SEARCH_URL, params=params, timeout=timeout_s)
+        resp.raise_for_status()
+        data = resp.json()
+        qid = data.get('search', [{}])[0].get('id')
+    except Exception:
+        qid = None
+    WIKIDATA_CACHE['entity_to_qid'][entity_text] = qid
+    return qid
+
+
+def _wikidata_fetch_triples(qid: str, session: requests.Session,
+                            timeout_s: float = 10.0, limit: int = 15
+                            ) -> List[Tuple[str, str]]:
+    """Fetch limited (relation, tail_label) pairs for a QID via SPARQL."""
+    if not qid:
+        return []
+    if qid in WIKIDATA_CACHE['qid_to_triples']:
+        return WIKIDATA_CACHE['qid_to_triples'][qid]
+
+    query = f"""
+    SELECT ?prop ?propLabel ?objLabel WHERE {{
+      VALUES ?prop {{ wdt:P31 wdt:P279 wdt:P361 wdt:P17 wdt:P131 wdt:P1376 wdt:P127 }}
+      wd:{qid} ?prop ?obj .
+      SERVICE wikibase:label {{ bd:serviceParam wikibase:language "en". }}
+    }} LIMIT {limit}
+    """
+    params = {'format': 'json', 'query': query}
+    triples: List[List[str]] = []
+    try:
+        resp = session.get(WIKIDATA_SPARQL_URL, params=params, timeout=timeout_s,
+                           headers={'User-Agent': 'EKNet/1.0'})
+        resp.raise_for_status()
+        data = resp.json()
+        for row in data.get('results', {}).get('bindings', []):
+            prop_label = row.get('propLabel', {}).get('value')
+            obj_label = row.get('objLabel', {}).get('value')
+            if prop_label and obj_label:
+                triples.append([prop_label, obj_label])
+    except Exception:
+        triples = []
+
+    WIKIDATA_CACHE['qid_to_triples'][qid] = triples
+    return triples
+
+
+def _wikidata_relation_id(prop_label: str) -> int:
+    prop_label = prop_label.strip().lower().replace(' ', '_')
+    return RELATION_MAP.get(prop_label, NUM_RELATIONS - 1)
+
+
+def extract_triples_spacy(text: str, max_triples: int = 30,
+                          use_wikidata: bool = True,
+                          session: Optional[requests.Session] = None
+                          ) -> List[Tuple[int, int, int]]:
+    """Use spaCy NER to extract triples. Optionally enrich with Wikidata."""
     doc = NLP(text[:5000])   # limit to 5000 chars for speed
     triples = []
     entities = [(ent.text, ent.label_) for ent in doc.ents]
-    # Create triples between consecutive entity pairs
+
+    # Create local triples between consecutive entity pairs
     for i in range(len(entities) - 1):
         e1, l1 = entities[i]
-        e2, l2 = entities[i + 1]
+        e2, _ = entities[i + 1]
         rel_id = RELATION_MAP.get(l1, NUM_RELATIONS - 1)
         h = get_entity_id(e1)
         t = get_entity_id(e2)
         triples.append((h, rel_id, t))
         if len(triples) >= max_triples:
             break
-    return triples
+
+    if not use_wikidata or len(triples) >= max_triples:
+        return triples[:max_triples]
+
+    if session is None:
+        session = requests.Session()
+
+    # Enrich with Wikidata triples per entity
+    for ent_text, _ in entities:
+        if len(triples) >= max_triples:
+            break
+        qid = _wikidata_search_entity(ent_text, session=session)
+        wd_triples = _wikidata_fetch_triples(qid, session=session)
+        for prop_label, obj_label in wd_triples:
+            rel_id = _wikidata_relation_id(prop_label)
+            h = get_entity_id(ent_text)
+            t = get_entity_id(obj_label)
+            triples.append((h, rel_id, t))
+            if len(triples) >= max_triples:
+                break
+        time.sleep(0.05)  # small delay to avoid hammering endpoint
+
+    return triples[:max_triples]
 
 
 def extract_triples_regex(text: str, max_triples: int = 30
@@ -188,10 +299,61 @@ def extract_triples_regex(text: str, max_triples: int = 30
     return triples
 
 
-def extract_triples(text: str, max_triples: int = 30):
-    if SPACY_AVAILABLE:
-        return extract_triples_spacy(text, max_triples)
+def extract_triples(text: str, max_triples: int = 30,
+                    use_wikidata: bool = True,
+                    session: Optional[requests.Session] = None,
+                    use_spacy: bool = True):
+    if SPACY_AVAILABLE and use_spacy:
+        return extract_triples_spacy(text, max_triples,
+                                     use_wikidata=use_wikidata,
+                                     session=session)
     return extract_triples_regex(text, max_triples)
+
+
+# ────────────────────────────────────────────────────────────────────────────
+# SENTENCE SPLITTING + PSEUDO COMMENT
+# ────────────────────────────────────────────────────────────────────────────
+def split_sentences(text: str, max_sentences: int = 12) -> List[str]:
+    # Simple English sentence splitter with punctuation heuristics
+    sents = re.split(r'(?<=[.!?])\s+', text.strip())
+    sents = [s.strip() for s in sents if s.strip()]
+    return sents[:max_sentences]
+
+
+def build_sentence_tokens(vocab: Vocabulary, text: str, idf: Dict[int, float],
+                          max_sentences: int, max_words: int
+                          ) -> Tuple[List[List[int]], List[List[float]]]:
+    sents = split_sentences(text, max_sentences=max_sentences)
+    sent_ids = []
+    sent_weights = []
+    for sent in sents:
+        ids = vocab.encode(sent, max_len=max_words)
+        weights = compute_tfidf_weights(ids, idf, max_words)
+        sent_ids.append(ids + [0] * (max_words - len(ids)))
+        sent_weights.append(weights.tolist())
+    # Pad to fixed number of sentences
+    while len(sent_ids) < max_sentences:
+        sent_ids.append([0] * max_words)
+        sent_weights.append([0.0] * max_words)
+    return sent_ids[:max_sentences], sent_weights[:max_sentences]
+
+
+def extract_pseudo_comment(text: str, vocab: Vocabulary, idf: Dict[int, float],
+                           max_len: int = 50, top_k: int = 2) -> List[int]:
+    """Extractive pseudo-comment using top TF-IDF sentences."""
+    sents = split_sentences(text, max_sentences=12)
+    if not sents:
+        return [Vocabulary.BOS, Vocabulary.EOS]
+
+    scores = []
+    for sent in sents:
+        ids = vocab.encode(sent, max_len=128)
+        tfidf = compute_tfidf_weights(ids, idf, max_len=128)
+        scores.append(float(np.sum(tfidf)))
+    ranked = [s for _, s in sorted(zip(scores, sents), key=lambda x: -x[0])]
+    comment_text = " ".join(ranked[:top_k])
+    ids = vocab.encode(comment_text, max_len=max_len - 2)
+    return [Vocabulary.BOS] + ids + [Vocabulary.EOS]
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -247,21 +409,49 @@ class NewsDataset(Dataset):
                  vocab: Vocabulary,
                  idf: Dict[int, float],
                  max_seq_len: int = 512,
-                 max_triples: int = 30):
+                 max_triples: int = 30,
+                 max_sentences: int = 12,
+                 max_words_per_sentence: int = 40,
+                 use_wikidata: bool = True,
+                 use_spacy_ner: bool = True,
+                 use_comment_gen: bool = False,
+                 max_comment_len: int = 50,
+                 wikidata_session: Optional[requests.Session] = None,
+                 return_text: bool = False):
         self.texts       = texts
         self.labels      = labels
         self.vocab       = vocab
         self.idf         = idf
         self.max_seq_len = max_seq_len
         self.max_triples = max_triples
+        self.max_sentences = max_sentences
+        self.max_words_per_sentence = max_words_per_sentence
+        self.use_wikidata = use_wikidata
+        self.use_spacy_ner = use_spacy_ner
+        self.use_comment_gen = use_comment_gen
+        self.max_comment_len = max_comment_len
+        self.wikidata_session = wikidata_session
+        self.return_text = return_text
 
         # Pre-process
         print("[Dataset] Extracting features ...")
         self.token_ids_list  = [vocab.encode(t, max_seq_len) for t in texts]
         self.tfidf_list      = [compute_tfidf_weights(ids, idf, max_seq_len)
                                 for ids in self.token_ids_list]
-        self.triples_list    = [extract_triples(t, max_triples) for t in texts]
+        self.triples_list    = [extract_triples(t, max_triples,
+                               use_wikidata=use_wikidata,
+                               session=wikidata_session,
+                               use_spacy=use_spacy_ner)
+                                for t in texts]
         self.onto_list       = [extract_ontology_features(t) for t in texts]
+        self.sent_ids_list, self.sent_weights_list = zip(*[
+            build_sentence_tokens(vocab, t, idf, max_sentences, max_words_per_sentence)
+            for t in texts
+        ])
+        if self.use_comment_gen:
+            self.comment_list = [extract_pseudo_comment(t, vocab, idf,
+                                                       max_len=max_comment_len)
+                                 for t in texts]
         print("[Dataset] Done.")
 
     def __len__(self):
@@ -287,7 +477,7 @@ class NewsDataset(Dataset):
         tail_ids += [0] * (T - len(tail_ids)); tail_ids = tail_ids[:T]
         mask      = mask[:T]
 
-        return {
+        item = {
             'token_ids':     torch.tensor(padded_ids, dtype=torch.long),
             'tfidf_weights': torch.tensor(tfidf,      dtype=torch.float),
             'head_ids':      torch.tensor(head_ids,   dtype=torch.long),
@@ -296,7 +486,16 @@ class NewsDataset(Dataset):
             'triple_mask':   torch.tensor(mask,       dtype=torch.float),
             'onto_features': torch.tensor(self.onto_list[idx], dtype=torch.float),
             'labels':        torch.tensor(self.labels[idx],    dtype=torch.long),
+            'sentence_ids':  torch.tensor(self.sent_ids_list[idx], dtype=torch.long),
+            'sentence_weights': torch.tensor(self.sent_weights_list[idx], dtype=torch.float),
         }
+        if self.use_comment_gen:
+            comment = self.comment_list[idx]
+            padded = comment + [Vocabulary.PAD] * (self.max_comment_len - len(comment))
+            item['comment_ids'] = torch.tensor(padded[:self.max_comment_len], dtype=torch.long)
+        if self.return_text:
+            item['raw_text'] = self.texts[idx]
+        return item
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -455,9 +654,17 @@ def prepare_dataloaders(
         batch_size: int = 32,
         max_seq_len: int = 256,
         max_triples: int = 20,
+    max_sentences: int = 12,
+    max_words_per_sentence: int = 40,
         val_ratio: float = 0.15,
         test_ratio: float = 0.15,
-        vocab_save_path: Optional[str] = None
+    vocab_save_path: Optional[str] = None,
+    use_wikidata: bool = True,
+    use_spacy_ner: bool = True,
+    use_comment_gen: bool = False,
+    max_comment_len: int = 50,
+    wikidata_cache_path: Optional[str] = None,
+    return_text_for_test: bool = False
 ) -> Tuple[DataLoader, DataLoader, DataLoader, Vocabulary, dict]:
     """
     Returns: train_loader, val_loader, test_loader, vocab, config_extras
@@ -502,12 +709,36 @@ def prepare_dataloaders(
     idf = build_idf(all_train_ids)
 
     # ── Datasets ─────────────────────────────────────────────────────────
+    # Load Wikidata cache if provided
+    if wikidata_cache_path and os.path.exists(wikidata_cache_path):
+        try:
+            with open(wikidata_cache_path) as f:
+                cache_data = json.load(f)
+            WIKIDATA_CACHE['entity_to_qid'] = cache_data.get('entity_to_qid', {})
+            WIKIDATA_CACHE['qid_to_triples'] = cache_data.get('qid_to_triples', {})
+            print(f"[Wikidata] Cache loaded from {wikidata_cache_path}")
+        except Exception:
+            print("[Wikidata] Failed to load cache; continuing without it.")
+
+    session = requests.Session()
     train_ds = NewsDataset(train_texts, train_labels, vocab, idf,
-                           max_seq_len, max_triples)
+                           max_seq_len, max_triples, max_sentences,
+                           max_words_per_sentence, use_wikidata, use_spacy_ner,
+                           use_comment_gen, max_comment_len,
+                           wikidata_session=session,
+                           return_text=False)
     val_ds   = NewsDataset(val_texts,   val_labels,   vocab, idf,
-                           max_seq_len, max_triples)
+                           max_seq_len, max_triples, max_sentences,
+                           max_words_per_sentence, use_wikidata, use_spacy_ner,
+                           use_comment_gen, max_comment_len,
+                           wikidata_session=session,
+                           return_text=False)
     test_ds  = NewsDataset(test_texts,  test_labels,  vocab, idf,
-                           max_seq_len, max_triples)
+                           max_seq_len, max_triples, max_sentences,
+                           max_words_per_sentence, use_wikidata, use_spacy_ner,
+                           use_comment_gen, max_comment_len,
+                           wikidata_session=session,
+                           return_text=return_text_for_test)
 
     train_loader = DataLoader(train_ds, batch_size=batch_size,
                               shuffle=True,  num_workers=0, drop_last=False)
@@ -515,6 +746,15 @@ def prepare_dataloaders(
                               shuffle=False, num_workers=0)
     test_loader  = DataLoader(test_ds,  batch_size=batch_size,
                               shuffle=False, num_workers=0)
+
+    # Persist Wikidata cache
+    if wikidata_cache_path:
+        try:
+            with open(wikidata_cache_path, 'w') as f:
+                json.dump(WIKIDATA_CACHE, f)
+            print(f"[Wikidata] Cache saved to {wikidata_cache_path}")
+        except Exception:
+            print("[Wikidata] Failed to save cache.")
 
     config_extras = {
         'vocab_size':   len(vocab),

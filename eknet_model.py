@@ -28,6 +28,7 @@ class TextEncoder(nn.Module):
                  dropout: float = 0.3):
         super().__init__()
         self.embedding = nn.Embedding(vocab_size, embed_dim, padding_idx=0)
+        self.sent_proj = nn.Linear(embed_dim, hidden_dim)
         self.bigru = nn.GRU(embed_dim, hidden_dim // 2,
                             num_layers=num_layers,
                             batch_first=True,
@@ -37,7 +38,25 @@ class TextEncoder(nn.Module):
         self.out_dim = hidden_dim
 
     def forward(self, token_ids: torch.Tensor,          # (B, seq_len)
-                tfidf_weights: torch.Tensor) -> torch.Tensor:   # (B, seq_len)
+                tfidf_weights: torch.Tensor,
+                sentence_ids: torch.Tensor = None,      # (B, S, W)
+                sentence_weights: torch.Tensor = None   # (B, S, W)
+                ) -> torch.Tensor:
+        # If sentence-level inputs are provided, follow the paper's
+        # weighted sentence embedding approach.
+        if sentence_ids is not None and sentence_weights is not None:
+            B, S, W = sentence_ids.size()
+            sent_emb = self.embedding(sentence_ids.view(B * S, W))
+            weights = sentence_weights.view(B * S, W, 1)
+            w_sum = weights.sum(dim=1, keepdim=True).clamp(min=1e-8)
+            weights = weights / w_sum
+            sent_vec = (sent_emb * weights).sum(dim=1)  # (B*S, embed_dim)
+            sent_vec = sent_vec.view(B, S, -1)
+            # Weighted average over sentences (uniform here)
+            text_vec = sent_vec.mean(dim=1)
+            text_vec = self.sent_proj(text_vec)
+            return self.dropout(text_vec)
+
         emb = self.embedding(token_ids)                  # (B, seq_len, embed_dim)
         # TF-IDF weighted pooling — safe against all-zero weights
         weights = tfidf_weights.unsqueeze(-1)            # (B, seq_len, 1)
@@ -293,6 +312,11 @@ class EKNet(nn.Module):
             hidden_dim = config['classifier_hidden'],
             dropout    = config['dropout']
         )
+        self.comment_context_len = config.get('comment_context_len', 8)
+        self.fused_proj = nn.Linear(
+            self.text_encoder.out_dim + self.kg_encoder.out_dim + self.ontology_module.out_dim,
+            config['text_hidden']
+        )
         # Optional comment generator
         self.use_comment_gen = config.get('use_comment_gen', False)
         if self.use_comment_gen:
@@ -317,7 +341,9 @@ class EKNet(nn.Module):
           comment_ids    (B, C) [optional]
         """
         text_vec  = self.text_encoder(batch['token_ids'],
-                                      batch['tfidf_weights'])
+                          batch['tfidf_weights'],
+                          batch.get('sentence_ids'),
+                          batch.get('sentence_weights'))
         kg_vec    = self.kg_encoder(batch['head_ids'],
                                     batch['rel_ids'],
                                     batch['tail_ids'],
@@ -327,13 +353,11 @@ class EKNet(nn.Module):
 
         outputs = {'logits': logits}
 
-        if self.use_comment_gen and 'comment_ids' in batch:
-            # Build fused sequence for generator (just repeat the fused vec)
+        if self.use_comment_gen and ('comment_ids' in batch or batch.get('generate_comment', False)):
+            # Build fused sequence for generator by repeating a projected vector
             fused = torch.cat([text_vec, kg_vec, onto_vec], dim=-1)
-            # Project to text_hidden dim
-            fused_seq = fused.unsqueeze(1).expand(-1, 10, -1)
-            # Simple projection to hidden dim
-            fused_seq = fused_seq[:, :, :self.config['text_hidden']]
+            fused_h = self.fused_proj(fused)
+            fused_seq = fused_h.unsqueeze(1).expand(-1, self.comment_context_len, -1)
             comment_logits = self.comment_gen(
                 fused_seq, batch.get('comment_ids'))
             outputs['comment_logits'] = comment_logits
